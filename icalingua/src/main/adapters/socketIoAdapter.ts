@@ -337,15 +337,24 @@ const attachSocketEvents = () => {
             }),
         )
     })
-    socket.on('removeMessages', (payload: { roomId?: number; messageIds?: (string | number)[] } | null) => {
-        const roomId = Number(payload?.roomId || 0)
-        const messageIds = Array.isArray(payload?.messageIds) ? payload.messageIds : []
-        if (!messageIds.length) return
-        ui.removeMessages(roomId, messageIds)
-        if (Number.isSafeInteger(roomId) && roomId !== 0) {
-            queueLocalStorageWrite((storage) => storage.removeMessages(roomId, messageIds))
-        }
-    })
+    socket.on(
+        'removeMessages',
+        (payload: { roomId?: number; messageIds?: (string | number)[]; replacementMessage?: Message } | null) => {
+            const roomId = Number(payload?.roomId || 0)
+            const messageIds = Array.isArray(payload?.messageIds) ? payload.messageIds : []
+            if (!messageIds.length) return
+            const replacementMessage = payload?.replacementMessage
+            ui.removeMessages(roomId, messageIds, replacementMessage)
+            if (Number.isSafeInteger(roomId) && roomId !== 0) {
+                queueLocalStorageWrite(async (storage) => {
+                    await storage.removeMessages(roomId, messageIds)
+                    if (replacementMessage) {
+                        await storage.addMessage(roomId, replacementMessage)
+                    }
+                })
+            }
+        },
+    )
     socket.on('setOnline', () => {
         ui.setOnline()
         reloadSelectedRoomOnReconnect()
@@ -1071,12 +1080,6 @@ const adapter: Adapter = {
     },
     deleteMessage(roomId: number, messageId: string) {
         socket.emit('deleteMessage', roomId, messageId)
-        queueLocalStorageWrite((storage) =>
-            storage.updateMessage(roomId, messageId, {
-                deleted: true,
-                reveal: false,
-            }),
-        )
     },
     async removeMessages(
         roomId: number,

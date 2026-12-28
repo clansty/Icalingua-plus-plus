@@ -390,12 +390,25 @@ export default {
             if (this.$refs.room?.scrollToMessage(atMessageId, false, true)) return
             await this.locateMessage(atMessageId)
         },
-        removeMessagesLocally(messageIds) {
+        removeMessagesLocally(messageIds, replacementMessage = null) {
             const ids = Array.isArray(messageIds) ? messageIds : []
             if (!ids.length) return
             const matches = (msg) => msg && ids.some((id) => messageIdsEquivalent(msg._id, id))
-            const nextMessages = this.messages.filter((msg) => !matches(msg))
-            if (nextMessages.length !== this.messages.length) {
+            let nextMessages = this.messages.filter((msg) => !matches(msg))
+            let changed = nextMessages.length !== this.messages.length
+            if (
+                replacementMessage &&
+                replacementMessage._id !== undefined &&
+                replacementMessage._id !== null &&
+                !nextMessages.some((msg) => msg && messageIdKey(msg._id) === messageIdKey(replacementMessage._id))
+            ) {
+                replacementMessage.__v_skip = true
+                nextMessages = [...nextMessages, replacementMessage].sort(
+                    (a, b) => Number(a?.time || 0) - Number(b?.time || 0),
+                )
+                changed = true
+            }
+            if (changed) {
                 this.messages = nextMessages
                 const index = new Map()
                 for (let i = 0; i < nextMessages.length; i++) {
@@ -637,7 +650,7 @@ export default {
                     }))
             })
 
-            this.lifecycleScope.onIpc('removeMessages', (_, { roomId, messageIds }) => {
+            this.lifecycleScope.onIpc('removeMessages', (_, { roomId, messageIds, replacementMessage }) => {
                 const targetRoomId = roomId || this.roomId
                 if (targetRoomId !== this.roomId) return
                 const ids = Array.isArray(messageIds) ? messageIds : []
@@ -656,7 +669,7 @@ export default {
                     this.$refs.room.dissolveMessages(visibleMatchedIds, () => {
                         for (const key of dissolveKeys) this.dissolvingMessageIds.delete(key)
                         if (this.roomId === targetRoomId) {
-                            this.removeMessagesLocally(ids)
+                            this.removeMessagesLocally(ids, replacementMessage)
                         }
                     })
                 } else {
@@ -672,7 +685,7 @@ export default {
                         stillHasUnanimated ||
                         !this.messages.some((msg) => msg && ids.some((id) => messageIdsEquivalent(msg._id, id)))
                     ) {
-                        this.removeMessagesLocally(ids)
+                        this.removeMessagesLocally(ids, replacementMessage)
                     }
                 }
             })

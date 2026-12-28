@@ -177,6 +177,143 @@ let isAutoFetching = false
 const MEMBER_CACHE_TTL = 5 * 60 * 1000 // 5分钟
 const memberInfoCache = new Map<string, { info: MemberInfo; timestamp: number }>()
 const recentPrivateMessageDeduplicator = createRecentPrivateMessageDeduplicator()
+const SELF_RECALL_TTL_MS = 15_000
+const SELF_RECALL_MAX_ENTRIES = 512
+const handledSelfRecalls: { roomId: number; messageId: string; seenAt: number }[] = []
+
+const pruneHandledSelfRecalls = (now: number) => {
+    for (let i = handledSelfRecalls.length - 1; i >= 0; i--) {
+        if (now - handledSelfRecalls[i].seenAt >= SELF_RECALL_TTL_MS) {
+            handledSelfRecalls.splice(i, 1)
+        }
+    }
+    while (handledSelfRecalls.length > SELF_RECALL_MAX_ENTRIES) {
+        handledSelfRecalls.shift()
+    }
+}
+
+const isRecalledBySelf = (selfUin: number, operatorId?: number | string | null): boolean => {
+    const selfNum = Number(selfUin)
+    if (!Number.isFinite(selfNum) || selfNum <= 0) return false
+    const opNum = Number(operatorId)
+    return Number.isFinite(opNum) && opNum === selfNum
+}
+
+const buildLocalSelfRecallNoticeId = (roomId: number, originalMessageId: string | number): string => {
+    const decoded = decodeMessageId(originalMessageId)
+    let canonicalKey: string
+    if (decoded?.type === 'group') {
+        canonicalKey = `g:${decoded.groupId}:${decoded.messageSeq}:${decoded.packetCount}`
+    } else if (decoded?.type === 'private') {
+        canonicalKey = `p:${decoded.peerId}:${decoded.messageSeq}:${decoded.self}`
+    } else {
+        canonicalKey = `r:${String(originalMessageId)}`
+    }
+    const hash = crypto.createHash('sha1').update(`${roomId}:${canonicalKey}`).digest('hex').slice(0, 16)
+    return `recall-${roomId}-${hash}`
+}
+
+const buildLocalSelfRecallNoticeMessage = (
+    roomId: number,
+    messageId: string,
+    existing: Message | null,
+    fallbackSenderId?: number | string | null,
+    fallbackUsername?: string | null,
+): Message => {
+    const selfNum = Number(bot?.uin)
+    const decoded = decodeMessageId(existing?._id ?? messageId)
+    const existingSender = Number(existing?.senderId)
+    const fbSender = Number(fallbackSenderId)
+    const senderNum =
+        Number.isFinite(existingSender) && existingSender > 0
+            ? existingSender
+            : Number.isFinite(fbSender) && fbSender > 0
+              ? fbSender
+              : decoded?.type === 'group' && decoded.senderId > 0
+                ? decoded.senderId
+                : 0
+    let isOwnMessage: boolean
+    if (senderNum > 0) {
+        isOwnMessage = Number.isFinite(selfNum) && selfNum > 0 && senderNum === selfNum
+    } else if (decoded?.type === 'private') {
+        isOwnMessage = decoded.self === 1
+    } else {
+        isOwnMessage = roomId > 0
+    }
+    const targetName =
+        String(existing?.username || '').trim() ||
+        String(fallbackUsername || '').trim() ||
+        (senderNum > 0 ? String(senderNum) : '')
+    const content = isOwnMessage
+        ? '你撤回了一条消息'
+        : targetName
+          ? `你撤回了 ${targetName} 的一条消息`
+          : '你撤回了一条消息'
+    const noticeTimeMs = Number(existing?.time) > 0 ? Number(existing?.time) : Date.now()
+    const noticeDate = new Date(noticeTimeMs)
+    return {
+        _id: buildLocalSelfRecallNoticeId(roomId, existing?._id ?? messageId),
+        username: '',
+        content,
+        senderId: Number.isFinite(selfNum) ? selfNum : 0,
+        timestamp: existing?.timestamp || formatDate('hh:mm:ss', noticeDate),
+        date: existing?.date || formatDate('yyyy/MM/dd', noticeDate),
+        time: noticeTimeMs,
+        system: true,
+        files: [],
+    }
+}
+
+const handleLocalSelfRecall = async (
+    roomId: number,
+    messageId: string | number,
+    fallbackSenderId?: number | string | null,
+    fallbackUsername?: string | null,
+) => {
+    const idStr = String(messageId ?? '').trim()
+    if (!idStr) return
+    const now = Date.now()
+    pruneHandledSelfRecalls(now)
+    if (handledSelfRecalls.some((e) => e.roomId === roomId && messageIdsEquivalent(e.messageId, idStr))) {
+        return
+    }
+    handledSelfRecalls.push({ roomId, messageId: idStr, seenAt: now })
+    pruneHandledSelfRecalls(now)
+    const unmark = () => {
+        for (let i = handledSelfRecalls.length - 1; i >= 0; i--) {
+            const entry = handledSelfRecalls[i]
+            if (entry.roomId === roomId && messageIdsEquivalent(entry.messageId, idStr)) {
+                handledSelfRecalls.splice(i, 1)
+            }
+        }
+    }
+    try {
+        let existing: Message | null = null
+        try {
+            existing = (await storage?.getMessage?.(roomId, idStr)) || null
+        } catch {}
+        const noticeMessage = buildLocalSelfRecallNoticeMessage(
+            roomId,
+            idStr,
+            existing,
+            fallbackSenderId,
+            fallbackUsername,
+        )
+        const res = await adapter.removeMessages(roomId, [idStr], { replacementMessage: noticeMessage })
+        if (!res?.ok) {
+            unmark()
+            return
+        }
+        const stamp = Date.now()
+        for (const removedId of res.removedIds || []) {
+            handledSelfRecalls.push({ roomId, messageId: String(removedId), seenAt: stamp })
+        }
+        pruneHandledSelfRecalls(stamp)
+    } catch (err) {
+        unmark()
+        throw err
+    }
+}
 
 const getOicqMapSnapshot = (groupId: number): MemberInfo[] => {
     const map = bot?.gml instanceof Map ? bot.gml.get(groupId) : null
@@ -480,24 +617,36 @@ const eventHandlers = {
             errorHandler(error, true)
         }
     },
-    friendRecall(data: FriendRecallEventData) {
+    async friendRecall(data: FriendRecallEventData) {
+        const roomId = data.user_id
+        if (isRecalledBySelf(bot.uin, data.operator_id)) {
+            await handleLocalSelfRecall(roomId, data.message_id)
+            return
+        }
         const recallInfo = {
             time: Date.now(),
             operator_id: String(data.operator_id),
         }
         //ui.deleteMessage(data.message_id)
-        ui.renewMessage(data.user_id, data.message_id, {
+        ui.renewMessage(roomId, data.message_id, {
             deleted: true,
             reveal: false,
             recallInfo: JSON.stringify(recallInfo),
         })
-        storage.updateMessage(data.user_id, data.message_id, {
+        storage.updateMessage(roomId, data.message_id, {
             deleted: true,
             reveal: false,
             recallInfo: JSON.stringify(recallInfo),
         })
     },
     async groupRecall(data: GroupRecallEventData) {
+        const roomId = -data.group_id
+        if (isRecalledBySelf(bot.uin, data.operator_id)) {
+            const member = bot.gml instanceof Map ? bot.gml.get(data.group_id)?.get(data.user_id) : null
+            const fallbackUsername = member ? member.card || member.nickname || '' : ''
+            await handleLocalSelfRecall(roomId, data.message_id, data.user_id, fallbackUsername)
+            return
+        }
         const operator = (await bot.getGroupMemberInfo(data.group_id, data.operator_id)).data
         const recallInfo = {
             time: Date.now(),
@@ -507,12 +656,12 @@ const eventHandlers = {
             recallInfo.operator_id = `${operator.card || operator.nickname}(${data.operator_id})`
         }
         //ui.deleteMessage(data.message_id)
-        ui.renewMessage(-data.group_id, data.message_id, {
+        ui.renewMessage(roomId, data.message_id, {
             deleted: true,
             reveal: false,
             recallInfo: JSON.stringify(recallInfo),
         })
-        storage.updateMessage(-data.group_id, data.message_id, {
+        storage.updateMessage(roomId, data.message_id, {
             deleted: true,
             reveal: false,
             recallInfo: JSON.stringify(recallInfo),
@@ -2559,8 +2708,7 @@ const adapter: OicqAdapter = {
         const res = await bot.deleteMsg(messageId)
         console.log(res)
         if (!res.error) {
-            ui.deleteMessage(messageId, roomId)
-            await storage.updateMessage(roomId, messageId, { deleted: true, reveal: false })
+            await handleLocalSelfRecall(roomId, messageId)
         } else {
             ui.notifyError({
                 title: 'Failed to delete message',
@@ -2572,7 +2720,7 @@ const adapter: OicqAdapter = {
         ui.hideMessage(messageId, roomId)
         await storage.updateMessage(roomId, messageId, { hide: true, reveal: false })
     },
-    async removeMessages(roomId: number, messageIds: (string | number)[]) {
+    async removeMessages(roomId: number, messageIds: (string | number)[], options?: { replacementMessage?: Message }) {
         const normalizedIds = Array.from(
             new Set(
                 (Array.isArray(messageIds) ? messageIds : [])
@@ -2583,8 +2731,12 @@ const adapter: OicqAdapter = {
         if (!normalizedIds.length) return { ok: false, error: '未指定要删除的消息' }
         const [prevLatest] = await storage.fetchMessages(roomId, {}, 1)
         const removedIds = await storage.removeMessages(roomId, normalizedIds)
+        const replacementMessage = options?.replacementMessage
+        if (replacementMessage) {
+            await storage.addMessage(roomId, replacementMessage)
+        }
         const broadcastIds = Array.from(new Set([...normalizedIds, ...removedIds]))
-        ui.removeMessages(roomId, broadcastIds)
+        ui.removeMessages(roomId, broadcastIds, replacementMessage)
 
         const room = await storage.getRoom(roomId)
         if (room) {
@@ -2616,7 +2768,7 @@ const adapter: OicqAdapter = {
                         timestamp:
                             nextLatest.timestamp ||
                             (nextLatest.time ? formatDate('hh:mm', new Date(nextLatest.time)) : ''),
-                        username: nextLatest.username || '',
+                        username: nextLatest.system ? '' : nextLatest.username || '',
                         userId: Number(nextLatest.senderId) || 0,
                     }
                 }

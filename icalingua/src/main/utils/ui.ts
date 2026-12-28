@@ -133,16 +133,19 @@ const ui = {
             sendToAllChatWindows('deleteMessage', messageId)
         }
     },
-    removeMessages(roomId: number, messageIds: (string | number)[]) {
+    removeMessages(roomId: number, messageIds: (string | number)[], replacementMessage?: Message) {
         const normalizedIds = Array.from(
             new Set((messageIds || []).filter((id) => id !== undefined && id !== null && String(id) !== '')),
         )
         if (!normalizedIds.length) return
-        sendToMainWindow('removeMessages', { roomId, messageIds: normalizedIds })
+        const payload = replacementMessage
+            ? { roomId, messageIds: normalizedIds, replacementMessage }
+            : { roomId, messageIds: normalizedIds }
+        sendToMainWindow('removeMessages', payload)
         if (roomId && isRoomInChatWindow(roomId)) {
-            sendToChatWindow(roomId, 'removeMessages', { roomId, messageIds: normalizedIds })
+            sendToChatWindow(roomId, 'removeMessages', payload)
         } else {
-            sendToAllChatWindows('removeMessages', { roomId, messageIds: normalizedIds })
+            sendToAllChatWindows('removeMessages', payload)
         }
     },
     hideMessage(messageId: string | number, roomId?: number) {
